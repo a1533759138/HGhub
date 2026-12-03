@@ -269,30 +269,13 @@ pub async fn api_me(state: State<'_, Api>) -> Result<Value, String> {
 #[tauri::command]
 pub async fn api_home(state: State<'_, Api>) -> Result<Value, String> {
     let mut data = state.get("/api/home").await?;
-    normalize_home_assets(&mut data, &base());
+    crate::catalog::normalize_home_assets(&mut data).await?;
     Ok(data)
 }
 
 #[tauri::command]
 pub async fn api_home_featured() -> Result<Value, String> {
     crate::catalog::home_featured().await
-}
-
-fn normalize_home_assets(data: &mut Value, base: &str) {
-    let Some(data) = data.as_object_mut() else { return; };
-    for section in ["featured", "latest", "topic_rec"] {
-        let Some(items) = data.get_mut(section).and_then(Value::as_array_mut) else { continue; };
-        for item in items {
-            for field in ["cover", "image"] {
-                let Some(path) = item.get(field).and_then(Value::as_str).map(str::to_string) else { continue; };
-                if path.starts_with('/') {
-                    if let Ok(url) = url::Url::parse(base).and_then(|origin| origin.join(&path)) {
-                        item[field] = Value::String(url.to_string());
-                    }
-                }
-            }
-        }
-    }
 }
 
 #[tauri::command]
@@ -565,19 +548,6 @@ mod tests {
         assert_eq!(category_path("a/b", 2, 500), "/api/videos/category/a%2Fb?page=2&size=50");
         assert_eq!(category_query("ai-duanju", 1, 20, "hot", false), "/api/videos/category/ai-duanju?page=1&size=20&sort=hot");
         assert_eq!(category_query("ai-duanju", 1, 50, "latest", true), "/api/videos/category/ai-duanju?page=1&size=50&is_original=1&sort=latest");
-    }
-
-    #[test]
-    fn normalizes_relative_assets_in_home_sections() {
-        let mut home = serde_json::json!({
-            "featured": [{ "cover": "/upload/a.jpg" }],
-            "latest": [{ "cover": "https://cdn.example/b.jpg" }],
-            "topic_rec": [{ "cover": "/upload/topic.jpg" }],
-        });
-        super::normalize_home_assets(&mut home, "https://mirror.example");
-        assert_eq!(home["featured"][0]["cover"], "https://mirror.example/upload/a.jpg");
-        assert_eq!(home["latest"][0]["cover"], "https://cdn.example/b.jpg");
-        assert_eq!(home["topic_rec"][0]["cover"], "https://mirror.example/upload/topic.jpg");
     }
 
     #[test]

@@ -108,6 +108,7 @@ pnpm ios:build        # 有开发者证书时直接出签名 IPA
 
 1. **统一 REST 请求**：直接调用 `{base}/api/**`，登录会话使用 `Authorization: Bearer`。旧边缘信封入口已停用，线路返回业务停用状态也会触发自动换线。
 2. **封面解密**：封面为 AES-128-CBC 密文，Rust 侧解密后经自定义协议输出，前端 `<img>` 直接使用。
+   首页 REST 的相对封面路径按官网首页的 `imageOrigin` 补全，优先复用 SSR 签名；网站域名不承载这些图片。
 3. **HLS 代理**：m3u8 与分片经自定义协议转发并改写 `#EXT-X-KEY` / 分片地址，绕开 WebView 的 CORS 与防盗链。
 4. **自定义协议**：Windows / Android 为 `http://hg.localhost/*`，macOS / iOS（WKWebView）为 `hg://localhost/*`。
    Rust 侧 `media.rs` 的 `LOCAL_ORIGIN` 与前端 `api.ts` 的 `LOCAL` 按平台取值，必须一致，否则封面与视频全部加载失败。

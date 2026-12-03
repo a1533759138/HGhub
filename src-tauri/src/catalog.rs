@@ -2,7 +2,7 @@
 
 use scraper::{ElementRef, Html, Selector};
 use serde_json::{json, Value};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 // 已核对公开 SSR 页每页 39 张卡片；末页不能用实际卡片数覆盖分页大小。
 const PAGE_SIZE: u64 = 39;
@@ -19,6 +19,93 @@ pub async fn home_featured() -> Result<Value, String> {
     let (base, bytes) = crate::net::fetch_public_page("/").await?;
     let html = std::str::from_utf8(&bytes).map_err(|_| "首页编码无效".to_string())?;
     parse_home_featured(&base, html)
+}
+
+/// 首页 REST 省略了封面的 CDN 域名；网站域名并不提供 /upload_* 图片。
+/// 优先复用 SSR 的完整签名 URL，未出现在 SSR 的卡片使用官网公布的图片源。
+pub async fn normalize_home_assets(data: &mut Value) -> Result<(), String> {
+    let needs_origin = ["featured", "latest", "topic_rec"].iter().any(|section| {
+        data[*section].as_array().is_some_and(|items| {
+            items.iter().any(|item| {
+                ["cover", "image"].iter().any(|field| {
+                    item[*field].as_str().is_some_and(|src| {
+                        !src.is_empty() && url::Url::parse(src).is_err()
+                    })
+                })
+            })
+        })
+    });
+    if !needs_origin {
+        return Ok(());
+    }
+    let (base, bytes) = crate::net::fetch_public_page("/").await?;
+    let source = std::str::from_utf8(&bytes).map_err(|_| "首页编码无效".to_string())?;
+    HomeImages::parse(&base, source)?.apply(data)
+}
+
+struct HomeImages {
+    page: url::Url,
+    origin: Option<url::Url>,
+    signed: HashMap<String, String>,
+}
+
+impl HomeImages {
+    fn parse(base: &str, source: &str) -> Result<Self, String> {
+        let page = url::Url::parse(base).map_err(|_| "首页地址无效".to_string())?;
+        let html = Html::parse_document(source);
+        let origin = html.select(&selector("script")?).find_map(|script| {
+            let text = script.text().collect::<String>();
+            let (_, rest) = text.split_once("window.__cloudfrontCompat")?;
+            let json = rest.trim_start().strip_prefix('=')?.trim_start();
+            let config = serde_json::Deserializer::from_str(json)
+                .into_iter::<Value>()
+                .next()?
+                .ok()?;
+            let origin = url::Url::parse(config["imageOrigin"].as_str()?).ok()?;
+            matches!(origin.scheme(), "http" | "https")
+                .then_some(origin)
+                .filter(|url| url.host_str().is_some())
+        });
+        let signed = html
+            .select(&selector("img[data-src]")?)
+            .filter_map(|image| page.join(image.value().attr("data-src")?).ok())
+            .filter(|url| matches!(url.scheme(), "http" | "https"))
+            .map(|url| (url.path().to_string(), url.to_string()))
+            .collect();
+        Ok(Self { page, origin, signed })
+    }
+
+    fn resolve(&self, source: &str) -> Result<String, String> {
+        // 已有签名的绝对地址必须原样保留，包括 query 参数。
+        if source.is_empty() || url::Url::parse(source).is_ok() {
+            return Ok(source.to_string());
+        }
+        let path = self.page.join(source).map_err(|_| "首页封面地址无效".to_string())?;
+        if source.starts_with("//") {
+            return Ok(path.to_string());
+        }
+        if let Some(signed) = self.signed.get(path.path()) {
+            return Ok(signed.clone());
+        }
+        let origin = self.origin.as_ref().ok_or_else(|| "首页缺少图片源配置，请重试".to_string())?;
+        origin.join(source)
+            .map(|url| url.to_string())
+            .map_err(|_| "首页图片源地址无效".to_string())
+    }
+
+    fn apply(&self, data: &mut Value) -> Result<(), String> {
+        for section in ["featured", "latest", "topic_rec"] {
+            let Some(items) = data.get_mut(section).and_then(Value::as_array_mut) else { continue; };
+            for item in items {
+                for field in ["cover", "image"] {
+                    if let Some(source) = item[field].as_str() {
+                        item[field] = Value::String(self.resolve(source)?);
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
 }
 
 fn category_path(cate: &str, page: u32, sort: &str) -> Result<(&'static str, String), String> {
@@ -267,6 +354,61 @@ fn parse_home_featured(base: &str, source: &str) -> Result<Value, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn homepage_covers_use_published_cdn_and_preserve_server_signatures() {
+        let source = r#"
+          <script>window.__cloudfrontCompat={"imageOrigin":"https://images.example"};window.ready=true;</script>
+          <img data-src="https://images.example/upload_01/hot.jpg?auth_key=server-hot&amp;v=2">
+          <img data-src="https://images.example/upload_01/topic.jpg?auth_key=server-topic">
+        "#;
+        let mut home = json!({
+            "featured": [{"id": 1, "cover": "/upload_01/hot.jpg"}],
+            // REST 首页片单可能比 SSR 多，未出现在 SSR 的路径也要走图片源。
+            "latest": [
+                {"id": 2, "cover": "/upload_01/new.png"},
+                {"id": 3, "cover": "https://other.example/signed.jpg?auth_key=keep"}
+            ],
+            "topic_rec": [{"id": 4, "cover": "/upload_01/topic.jpg"}],
+        });
+        let images = HomeImages::parse("https://site.example", source).unwrap();
+        images.apply(&mut home).unwrap();
+        assert_eq!(home["featured"][0]["cover"], "https://images.example/upload_01/hot.jpg?auth_key=server-hot&v=2");
+        assert_eq!(home["latest"][0]["cover"], "https://images.example/upload_01/new.png");
+        assert_eq!(home["latest"][1]["cover"], "https://other.example/signed.jpg?auth_key=keep");
+        assert_eq!(home["topic_rec"][0]["cover"], "https://images.example/upload_01/topic.jpg?auth_key=server-topic");
+        assert_eq!(images.resolve("//other.example/cover.jpg").unwrap(), "https://other.example/cover.jpg");
+        assert_eq!(images.resolve("").unwrap(), "");
+        assert_eq!(home["latest"][0]["id"], 2);
+    }
+
+    #[test]
+    fn missing_image_origin_never_falls_back_to_the_website_upload_path() {
+        let images = HomeImages::parse("https://site.example", "<html></html>").unwrap();
+        assert!(images.resolve("/upload_01/new.png").is_err());
+        let invalid = HomeImages::parse("https://site.example", r#"<script>window.__cloudfrontCompat={"imageOrigin":"file:///tmp"};</script>"#).unwrap();
+        assert!(invalid.resolve("/upload_01/new.png").is_err());
+    }
+
+    #[tokio::test]
+    #[ignore = "requires live upstream home data and media"]
+    async fn live_home_covers_download_and_decrypt() {
+        let mut home = crate::net::edge("GET", "/api/home", None, None).await.unwrap();
+        normalize_home_assets(&mut home).await.unwrap();
+        for section in ["latest", "featured", "topic_rec"] {
+            let items = home[section].as_array().unwrap();
+            let first = items[0]["cover"].as_str().unwrap();
+            // 额外验证 REST 中未出现在 SSR 的封面，确保 CDN 回退也能解密。
+            let fallback = items.iter().filter_map(|item| item["cover"].as_str())
+                .find(|cover| *cover != first && !cover.contains("auth_key="));
+            for cover in std::iter::once(first).chain(fallback) {
+                let (kind, image) = crate::media::load_image(cover).await.unwrap();
+                assert!(kind.starts_with("image/"));
+                assert!(image.starts_with(&[0xff, 0xd8]) || image.starts_with(b"\x89PNG") || image.starts_with(b"RIFF"));
+                println!("{section}: {kind}, {} decoded bytes, signed={}", image.len(), cover.contains("auth_key="));
+            }
+        }
+    }
 
     fn card(id: u64) -> String {
         format!(
